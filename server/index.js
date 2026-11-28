@@ -1112,6 +1112,7 @@ app.get('/api/farm-groups', requireAuth(), wrap((req, res) => {
 app.get('/api/groups-hosting', requireAuth(), wrap((req, res) => {
   res.json({ groups: db.prepare("SELECT * FROM group_orders WHERE host_id = ? AND host_kind = 'neighbor' ORDER BY deliver_date DESC").all(req.user.id).map((g) => publicGroup(g)) });
 }));
+app.get('/api/osm-status', (_req, res) => res.json(osm.status()));
 app.get('/api/email-status', (_req, res) => res.json({ enabled: emailEnabled }));
 
 

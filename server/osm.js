@@ -12,6 +12,10 @@ const OVERPASS = (process.env.OVERPASS_URL || 'https://overpass-api.de/api/inter
 const FIXTURE = process.env.OVERPASS_FIXTURE || ''; // tests: read a saved Overpass response instead of the network
 const REFRESH_DAYS = 30;
 const CELL = 1; // degrees
+const QV = 2; // bump to re-import every area after changing the query or the rules below
+db.exec('CREATE TABLE IF NOT EXISTS osm_cells (cell TEXT PRIMARY KEY, imported_at TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1)');
+if (!db.prepare("SELECT 1 FROM pragma_table_info('osm_cells') WHERE name = 'qv'").get()) db.exec('ALTER TABLE osm_cells ADD COLUMN qv INTEGER NOT NULL DEFAULT 1');
+if (!db.prepare("SELECT 1 FROM pragma_table_info('osm_cells') WHERE name = 'note'").get()) db.exec("ALTER TABLE osm_cells ADD COLUMN note TEXT NOT NULL DEFAULT ''");
 
 // The account that holds imported listings until a real owner claims them. Nobody can sign in to it.
 function systemUser() {
@@ -21,7 +25,7 @@ function systemUser() {
   return Number(db.prepare("INSERT INTO users (email,name,role,salt,password_hash) VALUES ('listings@farmdirect.invalid','FarmDirect listings','farmer',?,?)").run(salt, hash).lastInsertRowid);
 }
 
-const query = (s, w, n, e) => `[out:json][timeout:60];
+const query = (s, w, n, e) => `[out:json][timeout:120];
 (
   nwr["shop"="farm"]["name"](${s},${w},${n},${e});
   nwr["amenity"="marketplace"]["name"](${s},${w},${n},${e});
@@ -101,10 +105,13 @@ async function fetchCell(cell) {
           method: 'POST',
           headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': `FarmDirect/1.0 (+${site})`, accept: 'application/json' },
           body: 'data=' + encodeURIComponent(query(s, w, n, e)),
-          signal: AbortSignal.timeout(70000),
+          signal: AbortSignal.timeout(130000),
         });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        json = await r.json();
+        const j = await r.json();
+        // Overpass answers 200 with a "remark" and no results when the query ran out of time or memory.
+        if (j.remark && /error|timed out|out of memory/i.test(j.remark)) throw new Error(j.remark.slice(0, 160));
+        json = j;
         break;
       } catch (err) { errors.push(`${new URL(url).host}: ${err.message}`); }
     }
@@ -123,7 +130,7 @@ async function fetchCell(cell) {
       seen.add({ k: key, lat: l.lat, lng: l.lng });
       added += put(l);
     }
-    db.prepare('INSERT OR REPLACE INTO osm_cells (cell, imported_at, count, ok) VALUES (?, datetime(\'now\'), ?, 1)').run(cell, added);
+    db.prepare("INSERT OR REPLACE INTO osm_cells (cell, imported_at, count, ok, qv, note) VALUES (?, datetime('now'), ?, 1, ?, ?)").run(cell, added, QV, `${(json.elements || []).length} map features`);
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
   return added;
@@ -141,7 +148,7 @@ function importCell(cell) {
     } catch (e) {
       console.warn(`OpenStreetMap import for ${cell} failed: ${e.message}`);
       // Try again in about 20 minutes rather than on every page view.
-      db.prepare(`INSERT OR REPLACE INTO osm_cells (cell, imported_at, count, ok) VALUES (?, datetime('now', '-${REFRESH_DAYS} days', '+20 minutes'), 0, 0)`).run(cell);
+      db.prepare(`INSERT OR REPLACE INTO osm_cells (cell, imported_at, count, ok, qv, note) VALUES (?, datetime('now', '-${REFRESH_DAYS} days', '+20 minutes'), 0, 0, ?, ?)`).run(cell, QV, e.message.slice(0, 300));
     } finally { pending.delete(cell); }
     await new Promise((r) => setTimeout(r, 1500));
   });
@@ -150,7 +157,7 @@ function importCell(cell) {
   return p;
 }
 
-const fresh = db.prepare(`SELECT 1 FROM osm_cells WHERE cell = ? AND imported_at > datetime('now', '-${REFRESH_DAYS} days')`);
+const fresh = db.prepare(`SELECT 1 FROM osm_cells WHERE cell = ? AND qv >= ${QV} AND imported_at > datetime('now', '-${REFRESH_DAYS} days')`);
 // Make sure the squares around a point are imported. Resolves when they are (or right away if already done).
 function ensureArea(lat, lng) {
   if (!ENABLED || !Number.isFinite(lat) || !Number.isFinite(lng)) return Promise.resolve();
@@ -160,4 +167,8 @@ function ensureArea(lat, lng) {
   return Promise.all(todo.map(importCell));
 }
 
-module.exports = { ensureArea, toListing, ENABLED };
+// For checking imports: each area, when it was loaded, and how it went.
+const status = () => ({ enabled: ENABLED, places: db.prepare("SELECT COUNT(*) AS n FROM farms WHERE source = 'osm'").get().n,
+  cells: db.prepare('SELECT cell, imported_at, count AS new_places, ok, note FROM osm_cells ORDER BY imported_at DESC LIMIT 50').all() });
+
+module.exports = { ensureArea, toListing, status, ENABLED };
