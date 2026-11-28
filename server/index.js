@@ -2,13 +2,19 @@ const express = require('express');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { db, seed, seedExtras, seedGroups, setPlace, KINDS, CATEGORIES } = require('./db');
+const { db, seed, seedExtras, seedGroups, setPlace, markSamples, KINDS, CATEGORIES } = require('./db');
+const { seedSamples, refreshSamples } = require('./samples');
+const osm = require('./osm');
+const { verifyGoogleIdToken, googleClientId } = require('./google');
 const { notify, emailEnabled } = require('./notify');
 const cities = require('./cities');
 const { hashPassword, verifyPassword, signToken, authenticate, requireAuth } = require('./auth');
 
 // Demo farms help people try the app. Set SEED_DEMO=false for a real launch with no example data.
-if (process.env.SEED_DEMO !== 'false') { seed(); seedExtras(); seedGroups(); }
+if (process.env.SEED_DEMO !== 'false') {
+  seed(); seedExtras(); seedGroups(); seedSamples(); markSamples(); refreshSamples();
+  setInterval(refreshSamples, 6 * 3600e3).unref();
+}
 const userEmail = (id) => db.prepare('SELECT email FROM users WHERE id = ?').get(id)?.email;
 const ownerEmail = (farmId) => db.prepare('SELECT u.email FROM farms f JOIN users u ON u.id = f.owner_id WHERE f.id = ?').get(farmId)?.email;
 const userName = (id) => db.prepare('SELECT name FROM users WHERE id = ?').get(id)?.name || 'Someone';
@@ -63,6 +69,15 @@ function removeUpload(url) {
 }
 
 // ---------- helpers ----------
+const awrap = (fn) => (req, res) => {
+  Promise.resolve().then(() => fn(req, res)).catch((e) => {
+    if (e.status) return res.status(e.status).json({ error: e.message });
+    console.error(e);
+    res.status(500).json({ error: 'Server error.' });
+  });
+};
+// Real places from OpenStreetMap load in the background; wait a few seconds for a new area, then answer with what we have.
+const nearbyImport = (lat, lng) => Promise.race([osm.ensureArea(lat, lng), new Promise((r) => setTimeout(r, 6000))]);
 const wrap = (fn) => (req, res) => {
   try {
     fn(req, res);
@@ -118,6 +133,10 @@ function publicFarm(f) {
     group_discount_pct: f.group_discount_pct || 0,
     group_discount_over_cents: f.group_discount_over_cents || 0,
     group_radius_miles: f.group_radius_miles || 0,
+    source: f.source || 'owner',
+    offers: f.offers ? f.offers.split(',') : [],
+    osm_url: f.osm_id ? `https://www.openstreetmap.org/${f.osm_id}` : '',
+    osm_what: f.osm_tags ? (JSON.parse(f.osm_tags).what || '') : '',
   };
 }
 const ownFarmGuard = (farm, userId) => { if (farm.owner_id === userId) throw fail(400, 'This is your own farm. Use another account to buy from it.'); };
@@ -133,7 +152,7 @@ function ownedFarm(farmId, userId) {
 // The Maps JavaScript API key is meant to be used in the browser. Restrict it to your
 // domain (HTTP referrer restriction) in Google Cloud Console.
 app.get('/api/config', (_req, res) => {
-  res.json({ googleMapsKey: process.env.GOOGLE_MAPS_API_KEY || '' });
+  res.json({ googleMapsKey: process.env.GOOGLE_MAPS_API_KEY || '', googleClientId });
 });
 
 // ---------- auth ----------
@@ -169,6 +188,23 @@ app.post('/api/auth/login', wrap((req, res) => {
   });
 }));
 
+// Sign in with Google. Matches an existing account by Google ID, then by verified email; otherwise creates one.
+app.post('/api/auth/google', awrap(async (req, res) => {
+  const g = await verifyGoogleIdToken(str(req.body.credential, 4000));
+  let row = db.prepare('SELECT * FROM users WHERE google_sub = ?').get(g.sub) || db.prepare('SELECT * FROM users WHERE email = ?').get(g.email);
+  let created = false;
+  if (row && !row.google_sub) db.prepare('UPDATE users SET google_sub = ? WHERE id = ?').run(g.sub, row.id);
+  if (!row) {
+    const role = req.body.role === 'farmer' ? 'farmer' : 'buyer';
+    const { salt, hash } = hashPassword(crypto.randomBytes(24).toString('hex')); // no password: they sign in with Google
+    const id = Number(db.prepare('INSERT INTO users (email,name,role,salt,password_hash,google_sub) VALUES (?,?,?,?,?,?)')
+      .run(g.email, (g.name || g.email.split('@')[0]).slice(0, 100), role, salt, hash, g.sub).lastInsertRowid);
+    row = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+    created = true;
+  }
+  res.json({ token: signToken({ id: row.id, role: row.role }), user: { id: row.id, name: row.name, email: row.email, role: row.role }, created });
+}));
+
 app.get('/api/me', requireAuth(), wrap((req, res) => {
   const row = db.prepare('SELECT id,name,email,role FROM users WHERE id = ?').get(req.user.id);
   if (!row) throw fail(401, 'Account not found.');
@@ -194,19 +230,19 @@ const TYPE_TEST = {
   restaurants: (f) => f.kind === 'restaurant',
   groceries: (f) => f.kind === 'grocery',
   others: (f) => f.kind === 'other',
-  upick: (f) => f.experiences.some((e) => e.type === 'pick'),
+  upick: (f) => f.experiences.some((e) => e.type === 'pick') || f.offers.includes('pick'),
   csa: (f) => f.csa_count > 0,
   wholesale: (f) => f.wholesale,
-  experiences: (f) => f.experiences.length > 0,
+  experiences: (f) => f.experiences.length > 0 || f.offers.length > 0,
   events: (f) => f.event_count > 0,
   snap: (f) => f.accepts_snap,
   barns: (f) => f.kind === 'barn' || f.kind === 'ranch',
   groups: (f) => f.group_orders,
   'exp:day': (f) => f.experiences.some((e) => e.type === 'day'),
   'exp:learn': (f) => f.experiences.some((e) => e.type === 'learn'),
-  'exp:horse': (f) => f.experiences.some((e) => e.type === 'horse'),
+  'exp:horse': (f) => f.experiences.some((e) => e.type === 'horse') || f.offers.includes('horse'),
   'exp:tour': (f) => f.experiences.some((e) => e.type === 'tour'),
-  'exp:pick': (f) => f.experiences.some((e) => e.type === 'pick'),
+  'exp:pick': (f) => f.experiences.some((e) => e.type === 'pick') || f.offers.includes('pick'),
 };
 const today = () => new Date(Date.now() - 6 * 3600e3).toISOString().slice(0, 10); // a little behind UTC so US evenings still count as today
 const csaCount = db.prepare('SELECT COUNT(*) AS n FROM csa_shares WHERE farm_id = ? AND active = 1 AND removed = 0');
@@ -217,7 +253,11 @@ function directory({ lat, lng, radius, type = '', product = '', q = '', fulfillm
   const hasLoc = Number.isFinite(lat) && Number.isFinite(lng);
   const listingStmt = db.prepare('SELECT id,name,category,unit,price_cents,qty_available,harvest_date FROM listings WHERE farm_id = ? AND active = 1 AND qty_available > 0 ORDER BY name');
   const t = today();
-  let out = db.prepare('SELECT * FROM farms').all().map((f) => ({
+  const box = hasLoc && Number.isFinite(radius) && radius > 0;
+  const dLat = radius / 69, dLng = radius / (69 * Math.max(0.1, Math.cos((lat * Math.PI) / 180)));
+  const rows = box ? db.prepare('SELECT * FROM farms WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?').all(lat - dLat, lat + dLat, lng - dLng, lng + dLng)
+    : db.prepare('SELECT * FROM farms').all();
+  let out = rows.map((f) => ({
     ...publicFarm(f), distance_miles: hasLoc ? miles(lat, lng, f.lat, f.lng) : null, items: listingStmt.all(f.id),
     experiences: activeExperiences.all(f.id).map(publicExp), csa_count: csaCount.get(f.id).n, event_count: eventCount.get(f.id, t).n, post_count: postCount.get(f.id).n,
   }));
@@ -239,7 +279,8 @@ function directory({ lat, lng, radius, type = '', product = '', q = '', fulfillm
   return out;
 }
 
-app.get('/api/farms', wrap((req, res) => {
+app.get('/api/farms', awrap(async (req, res) => {
+  if (Number.isFinite(num(req.query.lat))) await nearbyImport(num(req.query.lat), num(req.query.lng));
   res.json({ farms: directory({
     lat: num(req.query.lat), lng: num(req.query.lng), radius: num(req.query.radius), type: str(req.query.type, 20),
     product: str(req.query.product || req.query.category, 20), q: str(req.query.q, 100).toLowerCase(),
@@ -290,21 +331,24 @@ function seasonFor(lat) {
 }
 
 // Everything a city page shows, in one request.
-app.get('/api/local', wrap((req, res) => {
+app.get('/api/local', awrap(async (req, res) => {
   const lat = num(req.query.lat), lng = num(req.query.lng), radius = num(req.query.radius) || 50;
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw fail(400, 'Give lat and lng.');
+  await nearbyImport(lat, lng);
   const all = directory({ lat, lng, radius });
   const counts = Object.fromEntries(Object.keys(TYPE_TEST).map((k) => [k, all.filter(TYPE_TEST[k]).length]));
   counts.all = all.length;
-  for (const t of Object.keys(EXP_TYPES)) counts['exp_' + t] = all.filter((f) => f.experiences.some((e) => e.type === t)).length;
+  for (const t of Object.keys(EXP_TYPES)) counts['exp_' + t] = all.filter((f) => f.experiences.some((e) => e.type === t) || f.offers.includes(t)).length;
+  counts.real = all.filter((f) => f.source === 'osm').length;
   counts.barns = all.filter((f) => f.kind === 'barn' || f.kind === 'ranch').length;
   counts.groups = openGroups({ lat, lng, radius }).length;
   const ids = new Set(all.map((f) => f.id));
-  const card = (f) => ({ id: f.id, name: f.name, kind: f.kind, place_label: f.place_label, distance_miles: f.distance_miles, cover_url: f.cover_url,
+  const card = (f) => ({ id: f.id, name: f.name, kind: f.kind, source: f.source, place_label: f.place_label, distance_miles: f.distance_miles, cover_url: f.cover_url,
     description: f.description, hours: f.hours, item_count: f.items.length, csa_count: f.csa_count, event_count: f.event_count, accepts_snap: f.accepts_snap });
-  const featured = [...all].sort((a, b) => (!!b.cover_url - !!a.cover_url) || (b.post_count + b.items.length + b.experiences.length * 2 + b.csa_count * 2) - (a.post_count + a.items.length + a.experiences.length * 2 + a.csa_count * 2) || a.distance_miles - b.distance_miles)
+  const featured = [...all].filter((f) => f.source !== 'osm').sort((a, b) => (!!b.cover_url - !!a.cover_url) || (b.post_count + b.items.length + b.experiences.length * 2 + b.csa_count * 2) - (a.post_count + a.items.length + a.experiences.length * 2 + a.csa_count * 2) || a.distance_miles - b.distance_miles)
     .filter((f) => f.kind !== 'market').slice(0, 6).map(card);
-  const markets = all.filter((f) => f.kind === 'market').slice(0, 6).map(card);
+  const markets = all.filter((f) => f.kind === 'market').sort((a, b) => (a.source === 'osm') - (b.source === 'osm') || a.distance_miles - b.distance_miles).slice(0, 6).map(card);
+  const real = all.filter((f) => f.source === 'osm').slice(0, 8).map(card);
   const products = {};
   for (const f of all) for (const c of new Set(f.items.map((i) => i.category))) products[c] = (products[c] || 0) + 1;
   const nearbyItems = {};
@@ -317,7 +361,7 @@ app.get('/api/local', wrap((req, res) => {
     .map((c) => { const f = all.find((x) => x.id === c.farm_id); return { ...publicShare(c), farm_name: f.name, currency: f.currency, distance_miles: f.distance_miles }; })
     .sort((a, b) => a.distance_miles - b.distance_miles).slice(0, 6);
   res.json({
-    counts, featured, markets, events, experiences, csa, groups: openGroups({ lat, lng, radius }).slice(0, 6),
+    counts, featured, markets, real, events, experiences, csa, groups: openGroups({ lat, lng, radius }).slice(0, 6),
     products: Object.entries(products).sort((a, b) => b[1] - a[1]).map(([category, farms]) => ({ category, farms })),
     gallery: gallery(ids, 12),
     in_season: { season, nearby: Object.values(nearbyItems).sort((a, b) => b.farms - a.farms).slice(0, 16), typical: SEASONAL[season] },
@@ -951,6 +995,19 @@ app.patch('/api/orders/:id/status', requireAuth(), wrap((req, res) => {
   res.json({ ok: true });
 }));
 
+// ---------- claiming a listing imported from OpenStreetMap ----------
+app.post('/api/farms/:id/claim', requireAuth(), wrap((req, res) => {
+  const farm = db.prepare('SELECT * FROM farms WHERE id = ?').get(req.params.id);
+  if (!farm) throw fail(404, 'Listing not found.');
+  if (farm.source !== 'osm') throw fail(400, 'This listing already has an owner.');
+  const contact = str(req.body.contact, 200);
+  if (!contact) throw fail(400, 'Add a phone number or email so we can confirm you run this place.');
+  if (db.prepare("SELECT 1 FROM claims WHERE farm_id = ? AND user_id = ? AND status = 'requested'").get(farm.id, req.user.id)) throw fail(409, 'You already asked to claim this listing. We will be in touch.');
+  db.prepare('INSERT INTO claims (farm_id, user_id, contact, note) VALUES (?,?,?,?)').run(farm.id, req.user.id, contact, str(req.body.note, 1000));
+  if (process.env.ADMIN_EMAIL) notify(process.env.ADMIN_EMAIL, `Claim request: ${farm.name}`, [`${userName(req.user.id)} (${userEmail(req.user.id)}) says they run ${farm.name}.`, `Contact: ${contact}`, str(req.body.note, 1000)], `/farm/${farm.id}`);
+  res.status(201).json({ ok: true });
+}));
+
 // ---------- group orders ----------
 const groupTotal = db.prepare("SELECT COALESCE(SUM(items_total_cents),0) AS cents, COUNT(DISTINCT buyer_id) AS households FROM orders WHERE group_id = ? AND status != 'cancelled'");
 function publicGroup(g, farm) {
@@ -1064,6 +1121,10 @@ app.get(/^\/(?!uploads\/).*/, (_req, res) => res.sendFile(path.join(__dirname, '
 
 const PORT = process.env.PORT || 3000;
 if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => console.log(`FarmDirect running on port ${PORT}`));
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`FarmDirect running on port ${PORT}`);
+    // Load real places for the pilot area in the background (Dallas, Fort Worth, Collin and Denton counties).
+    for (const [la, ln] of (process.env.OSM_PRELOAD || '33.0,-96.8;32.8,-97.3;33.4,-96.7').split(';').map((p) => p.split(',').map(Number))) osm.ensureArea(la, ln);
+  });
 }
 module.exports = app;

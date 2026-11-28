@@ -1,0 +1,155 @@
+// Real farms, farm shops, farmers' markets, stables and orchards from OpenStreetMap (https://www.openstreetmap.org).
+// OpenStreetMap data is open under the ODbL: it may be stored and shown with credit to "OpenStreetMap contributors".
+// Imported places only carry facts from the map (name, address, phone, website, hours). They have no products or
+// prices until the owner claims the listing. Areas are fetched one 1°×1° square at a time, cached for 30 days.
+const fs = require('node:fs');
+const { db, setPlace } = require('./db');
+const { hashPassword } = require('./auth');
+
+const ENABLED = process.env.OSM_IMPORT !== 'false';
+const OVERPASS = process.env.OVERPASS_URL || 'https://overpass-api.de/api/interpreter';
+const FIXTURE = process.env.OVERPASS_FIXTURE || ''; // tests: read a saved Overpass response instead of the network
+const REFRESH_DAYS = 30;
+const CELL = 1; // degrees
+
+// The account that holds imported listings until a real owner claims them. Nobody can sign in to it.
+function systemUser() {
+  const row = db.prepare("SELECT id FROM users WHERE email = 'listings@farmdirect.invalid'").get();
+  if (row) return row.id;
+  const { salt, hash } = hashPassword(require('node:crypto').randomBytes(24).toString('hex'));
+  return Number(db.prepare("INSERT INTO users (email,name,role,salt,password_hash) VALUES ('listings@farmdirect.invalid','FarmDirect listings','farmer',?,?)").run(salt, hash).lastInsertRowid);
+}
+
+const query = (s, w, n, e) => `[out:json][timeout:60];
+(
+  nwr["shop"="farm"]["name"](${s},${w},${n},${e});
+  nwr["amenity"="marketplace"]["name"](${s},${w},${n},${e});
+  nwr["leisure"="horse_riding"]["name"](${s},${w},${n},${e});
+  nwr["sport"="equestrian"]["name"](${s},${w},${n},${e});
+  nwr["craft"="beekeeper"]["name"](${s},${w},${n},${e});
+  nwr["landuse"="orchard"]["name"](${s},${w},${n},${e});
+  nwr["place"="farm"]["name"](${s},${w},${n},${e});
+  nwr["landuse"="farmyard"]["name"](${s},${w},${n},${e});
+  nwr["building"="barn"]["name"](${s},${w},${n},${e});
+  nwr["tourism"="attraction"]["attraction"="farm"]["name"](${s},${w},${n},${e});
+  nwr["shop"="greengrocer"]["organic"]["name"](${s},${w},${n},${e});
+);
+out center tags 400;`;
+
+const NOT_FOOD_MARKET = /flea|swap|antique|mall|trade ?days|auto|car |storage|furniture|thrift|outlet|craft fair/i;
+const NOT_FARM = /cemetery|church|school|apartment|subdivision|estates|addition|hoa|park$|golf|apartments|baseball|softball|soccer|stadium/i;
+
+// Turn one map feature into a listing, or null if it isn't one.
+function toListing(el) {
+  const t = el.tags || {};
+  const name = (t.name || '').trim();
+  const lat = el.lat ?? el.center?.lat, lng = el.lon ?? el.center?.lon;
+  if (!name || !Number.isFinite(lat) || !Number.isFinite(lng) || NOT_FARM.test(name)) return null;
+  let kind, what, offers = '';
+  if (t.shop === 'farm') { kind = 'farmstand'; what = 'Farm shop'; }
+  else if (t.amenity === 'marketplace') { if (NOT_FOOD_MARKET.test(name)) return null; kind = 'market'; what = 'Market'; }
+  else if (t.leisure === 'horse_riding' || t.sport === 'equestrian') { kind = 'ranch'; what = 'Riding stable'; offers = 'horse'; }
+  else if (t.craft === 'beekeeper') { kind = 'farm'; what = 'Beekeeper'; }
+  else if (t.landuse === 'orchard') { kind = 'orchard'; what = 'Orchard'; }
+  else if (t.building === 'barn') { kind = 'barn'; what = 'Barn'; }
+  else if (t.shop === 'greengrocer') { kind = 'grocery'; what = 'Greengrocer'; }
+  else { kind = 'farm'; what = 'Farm'; }
+  if (/stable|equestrian|riding|horse/i.test(name) && !offers) { offers = 'horse'; if (kind === 'farm') kind = 'ranch'; }
+  if (/ranch/i.test(name) && kind === 'farm') kind = 'ranch';
+  if (/u-?pick|pick your own/i.test(name + ' ' + (t.description || ''))) offers = offers ? offers + ',pick' : 'pick';
+  const sells = [t.produce, t.product, t.crop].filter(Boolean).join(';').split(';').map((x) => x.trim().replace(/_/g, ' ')).filter(Boolean);
+  const address = [[t['addr:housenumber'], t['addr:street']].filter(Boolean).join(' '), t['addr:unit']].filter(Boolean).join(', ');
+  const desc = [t.description, sells.length ? `Sells: ${sells.slice(0, 8).join(', ')}.` : ''].filter(Boolean).join(' ');
+  return {
+    osm_id: `${el.type}/${el.id}`, name: name.slice(0, 120), kind, what, offers, lat, lng,
+    address: address.slice(0, 200), city: (t['addr:city'] || '').slice(0, 80),
+    phone: (t.phone || t['contact:phone'] || '').split(';')[0].slice(0, 40),
+    website: (t.website || t['contact:website'] || t.url || '').split(';')[0].slice(0, 300),
+    hours: (t.opening_hours || '').slice(0, 120),
+    description: desc.slice(0, 600),
+    tags: JSON.stringify({ what, sells: sells.slice(0, 8) }),
+  };
+}
+
+const upsert = () => {
+  const owner = systemUser();
+  const find = db.prepare('SELECT id, source FROM farms WHERE osm_id = ?');
+  const ins = db.prepare(`INSERT INTO farms (owner_id,name,kind,description,address,city,lat,lng,phone,pickup_enabled,pickup_instructions,delivery_enabled,
+    payment_note,website,hours,source,osm_id,offers,osm_tags) VALUES (?,?,?,?,?,?,?,?,?,0,'',0,'Ask the farm how they take payment.',?,?,'osm',?,?,?)`);
+  const upd = db.prepare(`UPDATE farms SET name=?,kind=?,description=?,address=?,city=?,lat=?,lng=?,phone=?,website=?,hours=?,offers=?,osm_tags=? WHERE id = ? AND source = 'osm'`);
+  return (l) => {
+    const had = find.get(l.osm_id);
+    if (had) { upd.run(l.name, l.kind, l.description, l.address, l.city, l.lat, l.lng, l.phone, l.website, l.hours, l.offers, l.tags, had.id); return 0; }
+    const id = Number(ins.run(owner, l.name, l.kind, l.description, l.address, l.city, l.lat, l.lng, l.phone, l.website, l.hours, l.osm_id, l.offers, l.tags).lastInsertRowid);
+    setPlace(id);
+    return 1;
+  };
+};
+
+async function fetchCell(cell) {
+  const [a, b] = cell.split(':').map(Number);
+  const s = a * CELL, w = b * CELL, n = s + CELL, e = w + CELL;
+  let json;
+  if (FIXTURE) json = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
+  else {
+    const site = process.env.SITE_URL || 'https://github.com/Harsha-Gumpalli/farmdirect';
+    const r = await fetch(OVERPASS, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': `FarmDirect/1.0 (+${site})` },
+      body: 'data=' + encodeURIComponent(query(s, w, n, e)),
+      signal: AbortSignal.timeout(70000),
+    });
+    if (!r.ok) throw new Error(`Overpass ${r.status}`);
+    json = await r.json();
+  }
+  const put = upsert();
+  let added = 0, seen = new Set();
+  db.exec('BEGIN');
+  try {
+    for (const el of json.elements || []) {
+      const l = toListing(el);
+      if (!l) continue;
+      // Skip duplicates: same name within ~300 m (a farm mapped as both a point and an area).
+      const key = l.name.toLowerCase();
+      if ([...seen].some((x) => x.k === key && Math.abs(x.lat - l.lat) < 0.003 && Math.abs(x.lng - l.lng) < 0.003)) continue;
+      seen.add({ k: key, lat: l.lat, lng: l.lng });
+      added += put(l);
+    }
+    db.prepare('INSERT OR REPLACE INTO osm_cells (cell, imported_at, count, ok) VALUES (?, datetime(\'now\'), ?, 1)').run(cell, added);
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  return added;
+}
+
+// One request at a time, a pause between them, as Overpass asks.
+let chain = Promise.resolve();
+const pending = new Map();
+function importCell(cell) {
+  if (pending.has(cell)) return pending.get(cell);
+  const p = chain.then(async () => {
+    try {
+      const n = await fetchCell(cell);
+      if (n) console.log(`OpenStreetMap: added ${n} places in cell ${cell}`);
+    } catch (e) {
+      console.warn(`OpenStreetMap import for ${cell} failed: ${e.message}`);
+      // Try again in a day rather than on every page view.
+      db.prepare("INSERT OR REPLACE INTO osm_cells (cell, imported_at, count, ok) VALUES (?, datetime('now', '-29 days'), 0, 0)").run(cell);
+    } finally { pending.delete(cell); }
+    await new Promise((r) => setTimeout(r, 1500));
+  });
+  pending.set(cell, p);
+  chain = p;
+  return p;
+}
+
+const fresh = db.prepare(`SELECT 1 FROM osm_cells WHERE cell = ? AND imported_at > datetime('now', '-${REFRESH_DAYS} days')`);
+// Make sure the squares around a point are imported. Resolves when they are (or right away if already done).
+function ensureArea(lat, lng) {
+  if (!ENABLED || !Number.isFinite(lat) || !Number.isFinite(lng)) return Promise.resolve();
+  const cells = new Set();
+  for (const dy of [-0.4, 0, 0.4]) for (const dx of [-0.5, 0, 0.5]) cells.add(`${Math.floor((lat + dy) / CELL)}:${Math.floor((lng + dx) / CELL)}`);
+  const todo = [...cells].filter((c) => !fresh.get(c));
+  return Promise.all(todo.map(importCell));
+}
+
+module.exports = { ensureArea, toListing, ENABLED };

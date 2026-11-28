@@ -334,3 +334,21 @@ table.pick td { padding: .3rem 0; border-bottom: 1px solid var(--line); }
 table.pick .r { text-align: right; }
 .hh { padding: .45rem 0; border-bottom: 1px solid var(--line); }
 @media (max-width: 640px) { .gfarm { grid-template-columns: 64px 1fr; } .gfarm .img { width: 64px; height: 64px; } .gtop { flex-direction: column; } }
+
+/* ---------- illustrated placeholders, sample and OpenStreetMap labels, Google sign-in ---------- */
+.ph.art { background-size: cover; background-position: center; background-image: url(/img/farm.svg); position: relative; }
+.ph.art i { font-style: normal; position: absolute; left: 8px; bottom: 8px; width: 2em; height: 2em; display: grid; place-items: center; font-size: .9rem;
+  border-radius: 50%; background: rgb(255 255 255 / .92); color: var(--k, var(--pine)); box-shadow: 0 1px 3px rgb(0 0 0 / .2); }
+.lp-hero .ph.art i { font-size: 1.4rem; left: 14px; bottom: 14px; }
+.ph.art.k-barn { background-image: url(/img/barn.svg); } .ph.art.k-ranch { background-image: url(/img/ranch.svg); }
+.ph.art.k-orchard { background-image: url(/img/orchard.svg); } .ph.art.k-garden { background-image: url(/img/garden.svg); }
+.ph.art.k-market, .ph.art.k-farmstand, .ph.art.k-grocery, .ph.art.k-restaurant { background-image: url(/img/market.svg); }
+.badge.sample { background: #fff4d6; color: #6b4b00; border: 1px solid var(--squash-line); }
+.badge.osm { background: var(--sky); color: #23505c; border: 1px solid var(--sky-line); }
+.claimbox { border-color: var(--sky-line); background: #f4fafb; }
+.gsi { display: grid; justify-items: center; gap: .5rem; margin-top: .9rem; }
+.gsi .or { display: flex; align-items: center; gap: .6rem; width: 100%; color: var(--muted); font-size: .88rem; }
+.gsi .or::before, .gsi .or::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.foot-note { border-top: 1px solid var(--line); margin-top: 1.2rem; padding-top: .8rem; font-size: .85rem; color: var(--muted); }
+.foot-note a { color: inherit; }
+.lp-hero .ph.art { background-size: auto 100%; background-repeat: repeat-x; background-position: left bottom; }

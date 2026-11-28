@@ -49,9 +49,11 @@
   const initial = (name) => esc((name || '?').trim().charAt(0).toUpperCase());
   const thumb = (f, cls = 'img') => (f.cover_url
     ? `<img class="${cls} media" src="${esc(f.cover_url)}" alt="" loading="lazy">`
-    : `<div class="${cls} ph k-${esc(f.kind)}" aria-hidden="true">${initial(f.name)}</div>`);
+    : `<div class="${cls} ph art k-${esc(f.kind)}" aria-hidden="true"><i>${initial(f.name)}</i></div>`);
   const badges = (f) => [
     `<span class="badge kind k-${esc(f.kind)}">${esc(kindName(f.kind))}</span>`,
+    f.source === 'sample' ? '<span class="badge sample" title="A made-up listing that shows how FarmDirect works">Sample</span>' : '',
+    f.source === 'osm' ? '<span class="badge osm" title="A real place from OpenStreetMap that hasn\'t joined FarmDirect yet">Not on FarmDirect yet</span>' : '',
     f.accepts_snap ? '<span class="badge snap">Accepts SNAP/EBT</span>' : '',
     f.wholesale ? '<span class="badge">Wholesale</span>' : '',
   ].join(' ');
@@ -161,6 +163,21 @@
     if (/^\/(dashboard|orders)/.test(location.pathname)) navigate('/');
     if (!silent) toast('Signed out.');
   }
+  // Sign in with Google (shown only when the site has a Google client ID).
+  let gsiLoad = null;
+  const siteConfig = () => (state.cfg ||= api('/config').catch(() => ({})));
+  const loadGsi = () => (gsiLoad ||= new Promise((ok, no) => {
+    const s = document.createElement('script'); s.src = 'https://accounts.google.com/gsi/client'; s.async = true; s.onload = ok; s.onerror = () => { gsiLoad = null; no(); }; document.head.appendChild(s);
+  }));
+  async function afterAuth(data, isNew, role) {
+    setSession(data.token, data.user);
+    authDialog.close();
+    toast(`Welcome, ${data.user.name.split(' ')[0]}.`);
+    if (isNew) setMode(role === 'farmer' ? 'owner' : 'visitor');
+    else if (data.user.role === 'farmer') setMode('owner');
+    try { state.mine = (await api('/my/farms')).farms[0]?.id || null; } catch { state.mine = null; }
+    if (state.mode === 'owner' && (isNew || /^\/(orders)?$/.test(location.pathname))) navigate('/dashboard'); else route();
+  }
   function openAuth(tab = 'login', message = '', role = 'buyer') {
     authDialog.innerHTML = `
       <div class="dlg">
@@ -188,6 +205,7 @@
           <p class="error" id="authError" role="alert"></p>
           <button class="btn" type="submit">${tab === 'login' ? 'Sign in' : 'Create account'}</button>
         </form>
+        <div id="gsiBox" class="gsi" hidden><span class="or">or</span><div id="gsiBtn"></div><p class="error" id="gsiErr" role="alert"></p></div>
         <p class="demo">Try it with a demo account (password <strong>farmdemo123</strong>): <strong>buyer@demo.farm</strong> to shop, <strong>bluebonnet@demo.farm</strong> to run a farm.</p>
       </div>`;
     if (!authDialog.open) authDialog.showModal();
@@ -200,14 +218,24 @@
       if (tab === 'register') { body.name = $('#a-name', authDialog).value; body.role = authDialog.querySelector('input[name=role]:checked').value; }
       try {
         const data = await api(tab === 'login' ? '/auth/login' : '/auth/register', { method: 'POST', body });
-        setSession(data.token, data.user);
-        authDialog.close();
-        toast(`Welcome, ${data.user.name.split(' ')[0]}.`);
-        if (tab === 'register') setMode(body.role === 'farmer' ? 'owner' : 'visitor');
-        else if (data.user.role === 'farmer') setMode('owner');
-        try { state.mine = (await api('/my/farms')).farms[0]?.id || null; } catch { state.mine = null; }
-        if (state.mode === 'owner' && (tab === 'register' || /^\/(orders)?$/.test(location.pathname))) navigate('/dashboard'); else route();
+        await afterAuth(data, tab === 'register', body.role);
       } catch (ex) { err.textContent = ex.message; }
+    });
+    siteConfig().then(async (cfg) => {
+      const box = $('#gsiBox', authDialog);
+      if (!cfg.googleClientId || !box) return;
+      try { await loadGsi(); } catch { return; }
+      if (!authDialog.open || !$('#gsiBtn', authDialog)) return;
+      box.hidden = false;
+      window.google.accounts.id.initialize({
+        client_id: cfg.googleClientId,
+        callback: async ({ credential }) => {
+          const r = authDialog.querySelector('input[name=role]:checked')?.value || role;
+          try { const data = await api('/auth/google', { method: 'POST', body: { credential, role: r } }); await afterAuth(data, data.created, r); }
+          catch (ex) { const e = $('#gsiErr', authDialog); if (e) e.textContent = ex.message; }
+        },
+      });
+      window.google.accounts.id.renderButton($('#gsiBtn', authDialog), { theme: 'outline', size: 'large', shape: 'pill', text: tab === 'login' ? 'signin_with' : 'signup_with', width: 300 });
     });
   }
   document.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) e.target.closest('dialog').close(); });
@@ -956,7 +984,7 @@
       <span class="meta">${esc(kindName(f.kind))}, ${esc(f.place_label)}${f.distance_miles != null ? ` · ${dist(f.distance_miles)}` : ''}</span></div></a>`;
     view.innerHTML = `<div class="wrap page">
       <div class="city-hd"><h1>Local food near ${esc(p.label)}</h1>
-        <div class="sub"><span class="muted">Within ${radText(state.radius || 50)}. Listings are posted by the farms and markets themselves.</span><a class="more" href="/cities" data-link>see more towns ›</a></div></div>
+        <div class="sub"><span class="muted">Within ${radText(state.radius || 50)}. Listings are posted by the farms and markets themselves${d.counts.real ? `, plus ${d.counts.real} real ${d.counts.real === 1 ? 'place' : 'places'} from OpenStreetMap` : ''}.</span><a class="more" href="/cities" data-link>see more towns ›</a></div></div>
       <nav class="near" aria-label="Near ${esc(town)}"><b>Near ${esc(town)}:</b>${near}<a href="${base()}/photos" data-link>photos</a></nav>
       <section class="visits"><div class="sec-hd"><h2>Visit a farm near ${esc(town)}</h2><a class="more" href="${base()}/experiences" data-link>all farm visits ›</a></div>
         <div class="vtiles">${VISITS.slice(1).map(([k, t]) => { const c = d.counts['exp_' + k] || 0; return `<a class="vt vt-${k}" href="${base()}/experiences/${k}" data-link><b>${esc(t)}</b><span>${c ? `${c} ${c === 1 ? 'place' : 'places'}` : 'None listed yet'}</span></a>`; }).join('')}
@@ -968,9 +996,12 @@
             ${d.featured.length ? `<div class="fcards">${d.featured.map(fcard).join('')}</div>` : '<p class="empty">No farms listed nearby yet.</p>'}</section>
           <section class="card"><div class="sec-hd"><h2>Group orders near ${esc(town)}</h2><a class="more" href="${base()}/group-orders" data-link>how group orders work ›</a></div>
             <p class="hint" style="margin-bottom:.6rem">Neighbors order together so the farm makes one trip to one drop-off spot, often with a bulk discount.</p>
-            ${d.groups && d.groups.length ? `<div class="rows">${d.groups.map(groupRow).join('')}</div>` : `<p class="empty">No open group orders nearby. <a href="${base()}/group-orders" data-link>Start one for your street or office</a>.</p>`}</section>
+            ${d.groups && d.groups.length ? `<div class="rows">${d.groups.slice(0, 3).map(groupRow).join('')}</div>${d.groups.length > 3 ? `<p style="margin-top:.6rem"><a href="${base()}/group-orders" data-link>See all ${d.counts.groups} open group orders ›</a></p>` : ''}` : `<p class="empty">No open group orders nearby. <a href="${base()}/group-orders" data-link>Start one for your street or office</a>.</p>`}</section>
           <section class="card"><div class="sec-hd"><h2>Farmers' markets</h2><a class="more" href="${base()}/markets" data-link>local farmers' markets ›</a></div>
             ${d.markets.length ? `<ul class="mlist">${d.markets.map((m) => `<li><span><a href="/farm/${m.id}" data-link>${esc(m.name)}</a><br><span class="meta">${esc(m.hours || m.place_label)}</span></span><span class="meta tnum">${dist(m.distance_miles)}</span></li>`).join('')}</ul>` : '<p class="empty">No markets listed nearby yet. Run one? <a href="/dashboard" data-link>List it free</a>.</p>'}</section>
+          ${d.real && d.real.length ? `<section class="card"><div class="sec-hd"><h2>More real farms and stables near ${esc(town)}</h2><a class="more" href="${base()}/listings" data-link>see them all ›</a></div>
+            <p class="hint" style="margin-bottom:.6rem">From OpenStreetMap. These places haven't joined FarmDirect yet, so call or visit their website for what they sell. Run one of them? Claim it free.</p>
+            <ul class="mlist">${d.real.map((m) => `<li><span><a href="/farm/${m.id}" data-link>${esc(m.name)}</a><br><span class="meta">${esc(kindName(m.kind))} · ${esc(m.place_label)}</span></span><span class="meta tnum">${dist(m.distance_miles)}</span></li>`).join('')}</ul></section>` : ''}
           <section class="card"><div class="sec-hd"><h2>From your local farmers</h2><a class="more" href="${base()}/products" data-link>more local products ›</a></div>
             ${d.products.length ? `<div class="cats">${d.products.map((c) => `<a href="${base()}/products/${esc(c.category)}" data-link>${esc(catName(c.category))}<span>${c.farms}</span></a>`).join('')}</div>` : '<p class="empty">No products listed nearby yet.</p>'}</section>
           <section class="card"><div class="sec-hd"><h2>In season near ${esc(town)} ${seasonName}</h2><a class="more" href="${base()}/products" data-link>see more farm products ›</a></div>
@@ -1065,10 +1096,14 @@
     if (f.experiences.some((e) => e.type === 'pick')) extra.push('<span class="chip how">U-pick</span>');
     if (f.event_count) extra.push(`<span class="chip how">${f.event_count} upcoming ${f.event_count === 1 ? 'event' : 'events'}</span>`);
     if (f.delivery_enabled) extra.push('<span class="chip how">Delivers</span>');
+    if (f.offers.includes('horse')) extra.push('<span class="chip xp">Horseback riding</span>');
+    if (f.offers.includes('pick') && !f.experiences.some((e) => e.type === 'pick')) extra.push('<span class="chip how">U-pick</span>');
+    if (f.source === 'osm') extra.push(`<span class="chip">${f.phone || f.website ? 'Contact them for products and prices' : 'Products and prices not listed yet'}</span>`);
     return `<li class="res"><a href="/farm/${f.id}" data-link tabindex="-1" aria-hidden="true">${thumb(f)}</a><div class="body">
       <div class="sec-hd" style="margin:0"><h3><a href="/farm/${f.id}" data-link>${esc(f.name)}</a></h3><span class="meta tnum">${dist(f.distance_miles)}</span></div>
       <div class="meta">${badges(f)} ${esc(f.place_label || f.city)}${f.hours ? ` · ${esc(f.hours)}` : ''}</div>
       ${f.description ? `<p class="desc">${esc(f.description)}</p>` : ''}
+      ${visits && f.source === 'osm' ? `<ul class="xplist"><li><a href="/farm/${f.id}" data-link><b>${esc(f.osm_what || kindName(f.kind))}</b></a><span class="meta">Real place from OpenStreetMap. ${f.phone ? `Call ${esc(f.phone)} to book.` : 'Contact them to book.'}</span><span class="price">Ask</span></li></ul>` : ''}
       ${visits ? `<ul class="xplist">${f.experiences.filter((e) => visits === '*' || e.type === visits).map((e) => `<li><a href="/farm/${f.id}#experiences" data-link><b>${esc(e.title)}</b></a>
         <span class="meta">${esc(EXP_SHORT[e.type])}${e.duration ? ` · ${esc(e.duration)}` : ''}${e.min_age ? ` · ages ${e.min_age}+` : ''}</span><span class="price">${esc(expPrice(e, f.currency))}</span></li>`).join('')}</ul>` : ''}
       ${extra.length || items.length ? `<div class="chips">${extra.join('')}${items.map((i) => `<span class="chip price">${esc(i.name)} ${money(i.price_cents, f.currency)}/${esc(i.unit)}</span>`).join('')}${f.experiences.filter((e) => e.type !== 'pick').slice(0, 2).map((e) => `<span class="chip xp">${esc(e.title)}</span>`).join('')}</div>` : ''}
@@ -1123,7 +1158,7 @@
     document.title = `${f.name}: ${kindName(f.kind)} in ${f.place_label || f.city} | FarmDirect`;
     view.innerHTML = `<div class="wrap page">
       ${own ? `<div class="notice">This is your public page, the way visitors see it. <a href="/dashboard" data-link>Edit it in your dashboard</a>.</div>` : ''}
-      <section class="lp-hero">${f.cover_url ? `<img class="cover media" src="${esc(f.cover_url)}" alt="Photo of ${esc(f.name)}">` : `<div class="ph k-${esc(f.kind)}" aria-hidden="true">${initial(f.name)}</div>`}
+      <section class="lp-hero">${f.cover_url ? `<img class="cover media" src="${esc(f.cover_url)}" alt="Photo of ${esc(f.name)}">` : `<div class="ph art k-${esc(f.kind)}" aria-hidden="true"><i>${initial(f.name)}</i></div>`}
         <div class="in"><h1>${esc(f.name)}</h1>
           <div class="meta">${badges(f)} ${esc(f.place_label || f.city)}${mi != null ? ` · ${dist(mi)} from ${esc(townName())}` : ''}${f.hours ? ` · ${esc(f.hours)}` : ''}</div>
           <div class="btn-group">${gmLink(gmDir(farmDest(f)), 'Get directions')}${gmLink(gmPlace(f.lat, f.lng), 'Open in Google Maps')}
@@ -1131,7 +1166,14 @@
             ${f.phone ? `<span class="chip">Phone: <span style="user-select:all">${esc(f.phone)}</span></span>` : ''}</div>
           <nav class="jump" aria-label="On this page">${sections.map(([k, t]) => `<a href="#${k}">${t}</a>`).join('')}</nav></div></section>
       <div class="lp-grid"><div class="page" style="gap:1.25rem">
-        <section class="card" id="about"><h2>About ${esc(f.name)}</h2><p>${esc(f.description || 'No description yet.')}</p></section>
+        ${f.source === 'osm' ? `<section class="card claimbox"><h2>This place hasn't joined FarmDirect yet</h2>
+          <p>${esc(f.name)} is a real ${esc((f.osm_what || kindName(f.kind)).toLowerCase())} listed on <a href="${esc(f.osm_url)}" target="_blank" rel="noopener">OpenStreetMap</a>. It has no products, prices or bookings here yet${f.phone || f.website ? ', so contact them directly before you visit' : ''}.</p>
+          ${f.offers.includes('horse') ? '<p><strong>Horseback riding:</strong> listed as a riding stable. Call ahead to ask about rides and lessons.</p>' : ''}
+          <div class="btn-group" style="margin-top:.6rem">${f.phone ? `<a class="btn small" href="tel:${esc(f.phone.replace(/[^+\d]/g, ''))}">Call ${esc(f.phone)}</a>` : ''}${f.website ? `<a class="btn small secondary" href="${esc(f.website)}" target="_blank" rel="noopener">Visit their website</a>` : ''}</div>
+          <div class="listbox" style="margin-top:1rem"><h3>Do you run ${esc(f.name)}?</h3><p>Claim this listing free to post what you harvest, take orders and bookings, and share updates. Buyers pay you directly.</p>
+            <button class="btn" type="button" id="claimBtn">Claim this listing</button></div></section>` : ''}
+        <section class="card" id="about"><h2>About ${esc(f.name)}</h2><p>${esc(f.description || (f.source === 'osm' ? 'No description on the map yet.' : 'No description yet.'))}</p>
+          ${f.source === 'sample' ? '<p class="hint" style="margin-top:.5rem">This is a sample listing: a made-up farm that shows how FarmDirect works. You can try ordering and booking with a free account.</p>' : ''}</section>
         ${d.listings.length ? `<section class="card" id="products"><h2>For sale now</h2><div class="rows" id="lp-items"></div><div id="cartBox" style="margin-top:.8rem"></div></section>` : ''}
         ${f.group_orders || d.groups.length ? `<section class="card" id="groups"><h2>Order with your neighbors</h2>
           <p style="margin-bottom:.6rem">${esc(f.name)} delivers group orders: everyone on a street, at an office or a school orders by one deadline, and the farm brings it all in one trip to one drop-off spot.
@@ -1151,7 +1193,7 @@
           ${f.hours ? `<p><strong>Hours:</strong> ${esc(f.hours)}</p>` : ''}
           ${d.listings.length && f.pickup_enabled ? `<p><strong>Pickup:</strong> ${esc(f.pickup_instructions || 'Arrange a time with the farmer.')}</p>` : ''}
           ${f.delivery_enabled ? `<p><strong>Delivery:</strong> within ${radText(f.delivery_radius_miles)}, ${f.delivery_fee_cents ? money(f.delivery_fee_cents, f.currency) + ' fee' : 'free'}</p>` : ''}
-          <p><strong>Payment:</strong> ${esc(f.payment_note)}</p>
+          ${f.source === 'osm' ? `<p class="meta">Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a></p>` : `<p><strong>Payment:</strong> ${esc(f.payment_note)}</p>`}
           ${f.accepts_snap ? '<p><strong>SNAP/EBT:</strong> accepted</p>' : ''}
         </div></section></aside></div></div>`;
     const map = Maps.create($('#lpMap'), f.lat, f.lng, 12); state.maps.push(map);
@@ -1159,6 +1201,7 @@
     if (d.listings.length) drawItems();
     bindOffers(f, own);
     $('#startGroup')?.addEventListener('click', () => openStartGroup(f));
+    $('#claimBtn')?.addEventListener('click', () => openClaim(f));
     if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
   }
 
@@ -1430,6 +1473,22 @@
       const body = { title: $('#e-title').value, date: $('#e-date').value, start_time: $('#e-start').value, end_time: $('#e-end').value, location: $('#e-loc').value, price: $('#e-price').value || 0, capacity: $('#e-cap').value || 0, about: $('#e-about').value };
       try { await api(editEvent ? '/events/' + editEvent : `/farms/${farm.id}/events`, { method: editEvent ? 'PUT' : 'POST', body }); toast(editEvent ? 'Event saved.' : 'Event posted.'); editEvent = null; renderFarmDashboard(); }
       catch (ex) { $('#eErr2').textContent = ex.message; }
+    });
+  }
+
+  function openClaim(f) {
+    if (!state.user) return openAuth('register', `Create a free account (or sign in) to claim ${f.name}.`, 'farmer');
+    dlg.innerHTML = `<div class="dlg"><div class="dlg-head"><h2 id="dlgTitle">Claim ${esc(f.name)}</h2><button class="close" type="button" aria-label="Close" data-close>✕</button></div>
+      <form id="clForm" novalidate><p class="hint" style="margin-bottom:.7rem">We check that you run this place before handing it over, usually by calling the number on the listing. Then it becomes yours to edit.</p>
+        <div class="field"><label for="cl-contact">Your phone or email</label><input id="cl-contact" type="text" autocomplete="tel" value="${esc(state.user.email)}"></div>
+        <div class="field"><label for="cl-note">How are you connected to it? <span class="hint">(optional)</span></label><input id="cl-note" type="text" placeholder="I'm the owner / I manage the barn"></div>
+        <p class="error" id="clErr" role="alert"></p>
+        <div class="btn-group"><button class="btn" type="submit">Send claim request</button><button class="btn secondary" type="button" data-close>Cancel</button></div></form></div>`;
+    dlg.showModal();
+    $('#clForm', dlg).addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try { await api(`/farms/${f.id}/claim`, { method: 'POST', body: { contact: $('#cl-contact', dlg).value, note: $('#cl-note', dlg).value } }); dlg.close(); toast("Claim sent. We'll contact you to confirm."); }
+      catch (ex) { $('#clErr', dlg).textContent = ex.message; }
     });
   }
 

@@ -267,6 +267,29 @@ CREATE TABLE IF NOT EXISTS group_orders (
 CREATE INDEX IF NOT EXISTS idx_groups_farm ON group_orders(farm_id, status);
 `);
 
+// ---------- where a listing came from ----------
+// source: 'owner' (a real account made it), 'sample' (fictional demo listing), 'osm' (imported from OpenStreetMap, not yet claimed).
+for (const [col, def] of [['source', "TEXT NOT NULL DEFAULT 'owner'"], ['osm_id', "TEXT NOT NULL DEFAULT ''"], ['offers', "TEXT NOT NULL DEFAULT ''"], ['osm_tags', "TEXT NOT NULL DEFAULT ''"]]) addColumn('farms', col, def);
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_farms_osm ON farms(osm_id) WHERE osm_id != ''");
+db.exec('CREATE INDEX IF NOT EXISTS idx_farms_geo ON farms(lat, lng)');
+addColumn('users', 'google_sub', "TEXT NOT NULL DEFAULT ''");
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google ON users(google_sub) WHERE google_sub != ''");
+db.exec(`
+CREATE TABLE IF NOT EXISTS osm_cells (cell TEXT PRIMARY KEY, imported_at TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS claims (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  farm_id INTEGER NOT NULL REFERENCES farms(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  contact TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'requested' CHECK (status IN ('requested','approved','declined')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+`);
+// Every demo account uses an @demo.farm address; mark their listings as samples.
+const markSamples = () => db.exec("UPDATE farms SET source = 'sample' WHERE source = 'owner' AND owner_id IN (SELECT id FROM users WHERE email LIKE '%@demo.farm')");
+markSamples();
+
 // Name each listing's place after the nearest town in the built-in list (powers city pages like /celina-tx).
 function setPlace(farmId) {
   const f = db.prepare('SELECT lat, lng FROM farms WHERE id = ?').get(farmId);
@@ -436,4 +459,4 @@ function seedGroups() {
   add.run(ranch.id, buyer.id, 'neighbor', 'Wilson Creek neighborhood, Maple Ct', 'Maple Ct cul-de-sac, McKinney', 33.205, -96.65, 'McKinney, TX', '+8 day', '+5 day', 'Hosted by a neighbor. Pick up from my porch the evening of delivery.');
 }
 
-module.exports = { db, seed, seedExtras, seedGroups, setPlace, KINDS, CATEGORIES };
+module.exports = { db, seed, seedExtras, seedGroups, setPlace, markSamples, KINDS, CATEGORIES };

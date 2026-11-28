@@ -13,6 +13,29 @@ A farm-to-buyer marketplace that works anywhere in the world. Farmers post what 
 - **For buyers:** My orders shows produce and group orders, group orders you host, CSA memberships, farm visit bookings and events.
 - **For farms, markets and stands:** a dashboard with tabs for orders, group orders, bookings, CSA members and shares, events and RSVPs, products, farm visits, photos and updates, and listing details.
 
+## Real places from OpenStreetMap
+
+When someone opens a town, the server loads real farms, farm shops, farmers' markets, orchards, barns and riding stables around it from [OpenStreetMap](https://www.openstreetmap.org) (through the Overpass API), stores them, and refreshes each area every 30 days. The Dallas–Fort Worth area is loaded at start-up.
+
+- These listings show only what the map knows: name, address, phone, website and opening hours. They are labelled **Not on FarmDirect yet** and have no products, prices or bookings.
+- Riding stables appear under Horseback riding, with a note to call ahead.
+- Owners can press **Claim this listing**. Claims are saved in the `claims` table, and emailed to `ADMIN_EMAIL` if set; check them before handing a listing over.
+- OpenStreetMap data is open (ODbL) and credited on every imported listing and in the footer. Google Maps place data can't be used this way: Google's terms don't allow copying it into another database.
+- Turn it off with `OSM_IMPORT=false`.
+
+## Sample listings
+
+With `SEED_DEMO=true` the site adds about 25 made-up farms, ranches, stables, markets and stands around Dallas–Fort Worth, with products, rides, classes, events, CSA shares and group orders. Each one is labelled **Sample**. Every few hours the server keeps them current: harvest dates stay recent, stock is topped up, past events move forward by whole weeks and group orders reopen. Real listings are never touched. Set `SEED_DEMO=false` for a real launch.
+
+## Sign in with Google
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), open **APIs & Services → OAuth consent screen**, choose **External**, and fill in the app name and your email.
+2. Under **APIs & Services → Credentials**, choose **Create credentials → OAuth client ID → Web application**.
+3. Under **Authorized JavaScript origins**, add your site (for example `https://farmdirect-production-adc2.up.railway.app`) and `http://localhost:3000` for testing. No redirect URI is needed.
+4. Copy the client ID and set it as `GOOGLE_CLIENT_ID`. The **Sign in with Google** button then appears in the sign-in dialog.
+
+The server checks Google's signature on every sign-in. A Google account with the same verified email as an existing account signs in to that account.
+
 ## Group orders
 
 Everyone on a street, at an office or a school orders from one farm by a deadline, and the farm brings it all in one trip.
@@ -161,6 +184,8 @@ Environment variables:
 - `GOOGLE_MAPS_API_KEY`: optional, turns on Google Maps.
 - `MAX_UPLOAD_MB`: largest photo or video allowed, default 50.
 - `RESEND_API_KEY`, `EMAIL_FROM`, `SITE_URL`: turn on email notifications.
+- `GOOGLE_CLIENT_ID`: turns on Sign in with Google.
+- `OSM_IMPORT`: `false` turns off importing real places from OpenStreetMap. `ADMIN_EMAIL` receives claim requests.
 - `SEED_DEMO`: `true` adds six example farms on first start so the site isn't empty; set `false` for a real launch.
 
 `/healthz` answers `{"ok":true}` for uptime checks. The app always runs one copy (SQLite); move to Postgres before running several.
