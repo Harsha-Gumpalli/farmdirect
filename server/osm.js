@@ -1,7 +1,7 @@
 // Real farms, farm shops, farmers' markets, stables and orchards from OpenStreetMap (https://www.openstreetmap.org).
 // OpenStreetMap data is open under the ODbL: it may be stored and shown with credit to "OpenStreetMap contributors".
 // Imported places only carry facts from the map (name, address, phone, website, hours). They have no products or
-// prices until the owner claims the listing. Areas are fetched one 1°×1° square at a time, cached for 30 days.
+// prices until the owner claims the listing. Areas are fetched one 0.5°×0.5° square at a time, cached for 30 days.
 const fs = require('node:fs');
 const { db, setPlace } = require('./db');
 const { hashPassword } = require('./auth');
@@ -11,8 +11,8 @@ const ENABLED = process.env.OSM_IMPORT !== 'false';
 const OVERPASS = (process.env.OVERPASS_URL || 'https://overpass-api.de/api/interpreter,https://overpass.private.coffee/api/interpreter,https://overpass.kumi.systems/api/interpreter,https://maps.mail.ru/osm/tools/overpass/api/interpreter').split(',');
 const FIXTURE = process.env.OVERPASS_FIXTURE || ''; // tests: read a saved Overpass response instead of the network
 const REFRESH_DAYS = 30;
-const CELL = 1; // degrees
-const QV = 2; // bump to re-import every area after changing the query or the rules below
+const CELL = 0.5; // degrees (about 55 km): small areas keep each query quick, which busy public servers prefer
+const QV = 3; // bump to re-import every area after changing the query or the rules below
 db.exec('CREATE TABLE IF NOT EXISTS osm_cells (cell TEXT PRIMARY KEY, imported_at TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1)');
 if (!db.prepare("SELECT 1 FROM pragma_table_info('osm_cells') WHERE name = 'qv'").get()) db.exec('ALTER TABLE osm_cells ADD COLUMN qv INTEGER NOT NULL DEFAULT 1');
 if (!db.prepare("SELECT 1 FROM pragma_table_info('osm_cells') WHERE name = 'note'").get()) db.exec("ALTER TABLE osm_cells ADD COLUMN note TEXT NOT NULL DEFAULT ''");
@@ -25,21 +25,12 @@ function systemUser() {
   return Number(db.prepare("INSERT INTO users (email,name,role,salt,password_hash) VALUES ('listings@farmdirect.invalid','FarmDirect listings','farmer',?,?)").run(salt, hash).lastInsertRowid);
 }
 
-const query = (s, w, n, e) => `[out:json][timeout:120];
-(
-  nwr["shop"="farm"]["name"](${s},${w},${n},${e});
-  nwr["amenity"="marketplace"]["name"](${s},${w},${n},${e});
-  nwr["leisure"="horse_riding"]["name"](${s},${w},${n},${e});
-  nwr["sport"="equestrian"]["name"](${s},${w},${n},${e});
-  nwr["craft"="beekeeper"]["name"](${s},${w},${n},${e});
-  nwr["landuse"="orchard"]["name"](${s},${w},${n},${e});
-  nwr["place"="farm"]["name"](${s},${w},${n},${e});
-  nwr["landuse"="farmyard"]["name"](${s},${w},${n},${e});
-  nwr["building"="barn"]["name"](${s},${w},${n},${e});
-  nwr["tourism"="attraction"]["attraction"="farm"]["name"](${s},${w},${n},${e});
-  nwr["shop"="greengrocer"]["organic"]["name"](${s},${w},${n},${e});
-);
-out center tags 400;`;
+const query = (s, w, n, e) => {
+  const b = `(${s},${w},${n},${e})`;
+  const sel = ['["shop"="farm"]', '["amenity"="marketplace"]', '["leisure"="horse_riding"]', '["sport"="equestrian"]', '["craft"="beekeeper"]',
+    '["landuse"="orchard"]', '["place"="farm"]', '["landuse"="farmyard"]', '["tourism"="attraction"]["attraction"="farm"]'];
+  return `[out:json][timeout:25];(${sel.map((t) => `nw${t}["name"]${b};`).join('')});out center tags 300;`;
+};
 
 const NOT_FOOD_MARKET = /flea|swap|antique|mall|trade ?days|auto|car |storage|furniture|thrift|outlet|craft fair/i;
 const NOT_FARM = /cemetery|church|school|apartment|subdivision|estates|addition|hoa|park$|golf|apartments|baseball|softball|soccer|stadium/i;
@@ -105,7 +96,7 @@ async function fetchCell(cell) {
           method: 'POST',
           headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': `FarmDirect/1.0 (+${site})`, accept: 'application/json' },
           body: 'data=' + encodeURIComponent(query(s, w, n, e)),
-          signal: AbortSignal.timeout(130000),
+          signal: AbortSignal.timeout(40000),
         });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const j = await r.json();
@@ -162,7 +153,7 @@ const fresh = db.prepare(`SELECT 1 FROM osm_cells WHERE cell = ? AND qv >= ${QV}
 function ensureArea(lat, lng) {
   if (!ENABLED || !Number.isFinite(lat) || !Number.isFinite(lng)) return Promise.resolve();
   const cells = new Set();
-  for (const dy of [-0.4, 0, 0.4]) for (const dx of [-0.5, 0, 0.5]) cells.add(`${Math.floor((lat + dy) / CELL)}:${Math.floor((lng + dx) / CELL)}`);
+  for (const dy of [-0.3, 0, 0.3]) for (const dx of [-0.35, 0, 0.35]) cells.add(`${Math.floor((lat + dy) / CELL)}:${Math.floor((lng + dx) / CELL)}`);
   const todo = [...cells].filter((c) => !fresh.get(c));
   return Promise.all(todo.map(importCell));
 }
