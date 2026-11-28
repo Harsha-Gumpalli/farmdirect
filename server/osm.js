@@ -7,7 +7,8 @@ const { db, setPlace } = require('./db');
 const { hashPassword } = require('./auth');
 
 const ENABLED = process.env.OSM_IMPORT !== 'false';
-const OVERPASS = process.env.OVERPASS_URL || 'https://overpass-api.de/api/interpreter';
+// Public Overpass servers, tried in order when one is busy.
+const OVERPASS = (process.env.OVERPASS_URL || 'https://overpass-api.de/api/interpreter,https://overpass.private.coffee/api/interpreter,https://overpass.kumi.systems/api/interpreter,https://maps.mail.ru/osm/tools/overpass/api/interpreter').split(',');
 const FIXTURE = process.env.OVERPASS_FIXTURE || ''; // tests: read a saved Overpass response instead of the network
 const REFRESH_DAYS = 30;
 const CELL = 1; // degrees
@@ -93,14 +94,21 @@ async function fetchCell(cell) {
   if (FIXTURE) json = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
   else {
     const site = process.env.SITE_URL || 'https://github.com/Harsha-Gumpalli/farmdirect';
-    const r = await fetch(OVERPASS, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': `FarmDirect/1.0 (+${site})` },
-      body: 'data=' + encodeURIComponent(query(s, w, n, e)),
-      signal: AbortSignal.timeout(70000),
-    });
-    if (!r.ok) throw new Error(`Overpass ${r.status}`);
-    json = await r.json();
+    const errors = [];
+    for (const url of OVERPASS) {
+      try {
+        const r = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': `FarmDirect/1.0 (+${site})`, accept: 'application/json' },
+          body: 'data=' + encodeURIComponent(query(s, w, n, e)),
+          signal: AbortSignal.timeout(70000),
+        });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        json = await r.json();
+        break;
+      } catch (err) { errors.push(`${new URL(url).host}: ${err.message}`); }
+    }
+    if (!json) throw new Error(errors.join('; '));
   }
   const put = upsert();
   let added = 0, seen = new Set();
@@ -129,11 +137,11 @@ function importCell(cell) {
   const p = chain.then(async () => {
     try {
       const n = await fetchCell(cell);
-      if (n) console.log(`OpenStreetMap: added ${n} places in cell ${cell}`);
+      console.log(`OpenStreetMap: cell ${cell} imported, ${n} new places`);
     } catch (e) {
       console.warn(`OpenStreetMap import for ${cell} failed: ${e.message}`);
-      // Try again in a day rather than on every page view.
-      db.prepare("INSERT OR REPLACE INTO osm_cells (cell, imported_at, count, ok) VALUES (?, datetime('now', '-29 days'), 0, 0)").run(cell);
+      // Try again in about 20 minutes rather than on every page view.
+      db.prepare(`INSERT OR REPLACE INTO osm_cells (cell, imported_at, count, ok) VALUES (?, datetime('now', '-${REFRESH_DAYS} days', '+20 minutes'), 0, 0)`).run(cell);
     } finally { pending.delete(cell); }
     await new Promise((r) => setTimeout(r, 1500));
   });
