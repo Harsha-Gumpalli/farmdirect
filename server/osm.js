@@ -12,7 +12,7 @@ const OVERPASS = (process.env.OVERPASS_URL || 'https://overpass-api.de/api/inter
 const FIXTURE = process.env.OVERPASS_FIXTURE || ''; // tests: read a saved Overpass response instead of the network
 const REFRESH_DAYS = 30;
 const CELL = 0.5; // degrees (about 55 km): small areas keep each query quick, which busy public servers prefer
-const QV = 3; // bump to re-import every area after changing the query or the rules below
+const QV = 4; // bump to re-import every area after changing the query or the rules below
 db.exec('CREATE TABLE IF NOT EXISTS osm_cells (cell TEXT PRIMARY KEY, imported_at TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1)');
 if (!db.prepare("SELECT 1 FROM pragma_table_info('osm_cells') WHERE name = 'qv'").get()) db.exec('ALTER TABLE osm_cells ADD COLUMN qv INTEGER NOT NULL DEFAULT 1');
 if (!db.prepare("SELECT 1 FROM pragma_table_info('osm_cells') WHERE name = 'note'").get()) db.exec("ALTER TABLE osm_cells ADD COLUMN note TEXT NOT NULL DEFAULT ''");
@@ -32,8 +32,10 @@ const query = (s, w, n, e) => {
   return `[out:json][timeout:25];(${sel.map((t) => `nw${t}["name"]${b};`).join('')});out center tags 300;`;
 };
 
+// The marketplace tag is often misused for ordinary shops, so a market must sound like a food or farmers' market.
+const FOOD_MARKET = /farm|grower|produce|harvest|fresh|green|organic|orchard|market square|public market|city market|community market/i;
 const NOT_FOOD_MARKET = /flea|swap|antique|mall|trade ?days|auto|car |storage|furniture|thrift|outlet|craft fair/i;
-const NOT_FARM = /cemetery|church|school|apartment|subdivision|estates|addition|hoa|park$|golf|apartments|baseball|softball|soccer|stadium/i;
+const NOT_FARM = /future farmers|\bffa\b|vape|smoke|cemetery|church|school|apartment|subdivision|estates|addition|hoa|park$|golf|apartments|baseball|softball|soccer|stadium/i;
 
 // Turn one map feature into a listing, or null if it isn't one.
 function toListing(el) {
@@ -43,7 +45,7 @@ function toListing(el) {
   if (!name || !Number.isFinite(lat) || !Number.isFinite(lng) || NOT_FARM.test(name)) return null;
   let kind, what, offers = '';
   if (t.shop === 'farm') { kind = 'farmstand'; what = 'Farm shop'; }
-  else if (t.amenity === 'marketplace') { if (NOT_FOOD_MARKET.test(name)) return null; kind = 'market'; what = 'Market'; }
+  else if (t.amenity === 'marketplace') { if (NOT_FOOD_MARKET.test(name) || !FOOD_MARKET.test(name)) return null; kind = 'market'; what = 'Market'; }
   else if (t.leisure === 'horse_riding' || t.sport === 'equestrian') { kind = 'ranch'; what = 'Riding stable'; offers = 'horse'; }
   else if (t.craft === 'beekeeper') { kind = 'farm'; what = 'Beekeeper'; }
   else if (t.landuse === 'orchard') { kind = 'orchard'; what = 'Orchard'; }
@@ -157,6 +159,16 @@ function ensureArea(lat, lng) {
   const todo = [...cells].filter((c) => !fresh.get(c));
   return Promise.all(todo.map(importCell));
 }
+
+// Remove imported places that no longer pass the rules above (nobody has claimed or used them).
+function cleanup() {
+  const rows = db.prepare("SELECT id, name, kind FROM farms WHERE source = 'osm'").all();
+  const del = db.prepare("DELETE FROM farms WHERE id = ? AND source = 'osm' AND NOT EXISTS (SELECT 1 FROM claims WHERE farm_id = farms.id) AND NOT EXISTS (SELECT 1 FROM orders WHERE farm_id = farms.id)");
+  let n = 0;
+  for (const f of rows) if (NOT_FARM.test(f.name) || (f.kind === 'market' && (NOT_FOOD_MARKET.test(f.name) || !FOOD_MARKET.test(f.name)))) n += Number(del.run(f.id).changes);
+  if (n) console.log(`OpenStreetMap: removed ${n} places that aren't farms or food markets`);
+}
+cleanup();
 
 // For checking imports: each area, when it was loaded, and how it went.
 const status = () => ({ enabled: ENABLED, places: db.prepare("SELECT COUNT(*) AS n FROM farms WHERE source = 'osm'").get().n,
